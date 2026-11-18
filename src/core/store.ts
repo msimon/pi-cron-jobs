@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import * as paths from "./paths";
-import type { AppState, Execution, Job, RunningExecution } from "./types";
+import type { AppState, Execution, Job, LastCheck, RunningExecution } from "./types";
 import { expiredCompletedJobs } from "./jobs";
 
 function ensureRoot(): void {
@@ -104,6 +104,23 @@ export function executionsForJob(jobId: string): Execution[] {
 
 export function countExecutions(jobId: string): number {
 	return executionsForJob(jobId).length;
+}
+
+// ---- last precheck ----
+// One small file per job, rewritten on every check. Kept out of state.json: the
+// extension read-modify-writes that file, and a check every few minutes would
+// race it and drop review/ignore marks.
+
+export function writeLastCheck(jobId: string, check: LastCheck): void {
+	atomicWrite(paths.checkFile(jobId), `${JSON.stringify(check)}\n`);
+}
+
+export function readLastCheck(jobId: string): LastCheck | null {
+	try {
+		return JSON.parse(readFileSync(paths.checkFile(jobId), "utf8")) as LastCheck;
+	} catch {
+		return null;
+	}
 }
 
 // ---- state ----
@@ -236,6 +253,13 @@ export function acquireLock(
 			// already gone
 		}
 	};
+}
+
+// Give a lock taken without run details (a precheck in progress, which should
+// not show as a run in /jobs) the details of the pi run that follows it.
+export function describeLock(jobId: string, run: Omit<RunningExecution, "jobId" | "pid">): void {
+	const lockPath = path.join(paths.root, `${jobId}${LOCK_SUFFIX}`);
+	atomicWrite(lockPath, JSON.stringify({ jobId, pid: process.pid, ...run }));
 }
 
 function pidAlive(pid: number): boolean {

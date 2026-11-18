@@ -13,6 +13,11 @@ export const stateFile = path.join(root, "state.json");
 export const logsDir = path.join(root, "logs");
 export const launchdDir = path.join(root, "launchd");
 export const sessionsDir = path.join(root, "sessions");
+export const checksDir = path.join(root, "checks"); // <jobId>.json: last precheck result
+
+export function checkFile(jobId: string): string {
+	return path.join(checksDir, `${jobId}.json`);
+}
 
 export function logFile(jobId: string, executionId: string): string {
 	return path.join(logsDir, jobId, `${executionId}.log`);

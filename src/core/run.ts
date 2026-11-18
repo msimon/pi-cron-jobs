@@ -3,14 +3,15 @@
 // append a record to the ledger. Used by the wrapper CLI (`run <jobId>`).
 
 import { spawn } from "node:child_process";
-import { mkdirSync, createWriteStream } from "node:fs";
+import { appendFileSync, mkdirSync, createWriteStream } from "node:fs";
 import path from "node:path";
 import * as store from "./store";
 import * as paths from "./paths";
 import { newExecutionId, sessionIdFor } from "./ids";
 import { closingInstruction, parseMarker, parseReview } from "./marker";
 import { notifyPolicy } from "./jobs";
-import type { Execution, ExecutionStatus, Job } from "./types";
+import type { Execution, ExecutionStatus, IdleCheck, Job } from "./types";
+import { PRECHECK_TIMEOUT_MS, precheckErrorReason, promptWithPrecheck, runPrecheck } from "./precheck";
 import { DARK_WAKE_REASON_PREFIX, detectWakeState, type WakeState } from "./darkwake";
 import { waitForNetwork, type NetState } from "./network";
 import { OFFLINE_REASON_PREFIX, SLEPT_REASON_PREFIX, classifyStderr } from "./outcome";
@@ -22,6 +23,7 @@ export interface RunOptions {
 	// Injectable for tests; default to the real macOS / network probes.
 	wakeCheck?: () => WakeState;
 	networkCheck?: () => Promise<NetState>;
+	precheckTimeoutMs?: number;
 }
 
 interface SpawnResult {
@@ -41,7 +43,7 @@ function fmtLocal(d: Date): string {
 	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-export function buildPiArgs(job: Job, sessionId: string, now = new Date()): string[] {
+export function buildPiArgs(job: Job, sessionId: string, now = new Date(), precheckOutput?: string): string[] {
 	const args = [
 		"--print",
 		"--session-dir",
@@ -59,7 +61,7 @@ export function buildPiArgs(job: Job, sessionId: string, now = new Date()): stri
 	if (job.excludeTools && job.excludeTools.length)
 		args.push("--exclude-tools", job.excludeTools.join(","));
 	if (job.flags && job.flags.length) args.push(...job.flags);
-	args.push(job.prompt);
+	args.push(precheckOutput ? promptWithPrecheck(job.prompt, precheckOutput) : job.prompt);
 	return args;
 }
 
@@ -204,7 +206,7 @@ function finalize(
 export async function runJob(
 	jobId: string,
 	opts: RunOptions = {},
-): Promise<Execution> {
+): Promise<Execution | IdleCheck> {
 	const job = store.getJob(jobId);
 	if (!job) throw new Error(`No such job: ${jobId}`);
 
@@ -226,11 +228,21 @@ export async function runJob(
 		});
 	}
 
+	// A precheck job polls: a missed check is caught by the next one, so a check
+	// the Mac slept through or ran offline is idle, not a skip in the ledger.
+	// Without this a 15-minute poller fills /jobs with "Mac was asleep" notices.
+	const idle = (detail: string): IdleCheck => {
+		const checkedAt = new Date().toISOString();
+		store.writeLastCheck(job.id, { at: checkedAt, result: "idle", detail });
+		return { jobId: job.id, status: "idle", checkedAt, detail };
+	};
+
 	// A job launched inside a DarkWake maintenance window cannot finish: macOS
 	// returns to sleep ~45s later and the wall-clock timeout kills it. Record it
 	// as skipped rather than burning the slot and reporting a false failure.
 	const wake = (opts.wakeCheck ?? detectWakeState)();
 	if (wake.darkWake) {
+		if (job.precheck) return idle(`${DARK_WAKE_REASON_PREFIX} — ${wake.detail}`);
 		return finalize(job, executionId, sessionId, logPath, now, {
 			status: "skipped",
 			reason: `${DARK_WAKE_REASON_PREFIX} — ${wake.detail}`,
@@ -241,20 +253,21 @@ export async function runJob(
 	// first request. Wait for it, and skip (not fail) if it never comes.
 	const netState = await (opts.networkCheck ?? (() => waitForNetwork()))();
 	if (!netState.online) {
+		if (job.precheck) return idle(`${OFFLINE_REASON_PREFIX} — ${netState.detail}`);
 		return finalize(job, executionId, sessionId, logPath, now, {
 			status: "skipped",
 			reason: `${OFFLINE_REASON_PREFIX} — ${netState.detail}`,
 		});
 	}
 
-	// overlap policy = drop
-	const release = store.acquireLock(job.id, {
-		executionId,
-		sessionId,
-		logPath,
-		startedAt: now.toISOString(),
-	});
+	// overlap policy = drop. A precheck job takes the lock without run details
+	// first, so a check in progress does not show in /jobs as a run; the details
+	// are added only once the check says pi is needed.
+	const runInfo = { executionId, sessionId, logPath, startedAt: now.toISOString() };
+	const release = store.acquireLock(job.id, job.precheck ? undefined : runInfo);
 	if (!release) {
+		// The run in flight already covers whatever this check would find.
+		if (job.precheck) return idle("previous run still in progress");
 		return finalize(job, executionId, sessionId, logPath, now, {
 			status: "skipped",
 			reason: "overlapping execution still running",
@@ -262,9 +275,24 @@ export async function runJob(
 	}
 
 	try {
+		let precheckOutput: string | undefined;
+		if (job.precheck) {
+			const gate = await gateOnPrecheck(job, job.precheck, logPath, opts.precheckTimeoutMs);
+			if (gate.kind === "idle") return idle(gate.detail);
+			if (gate.kind === "error") {
+				return finalize(job, executionId, sessionId, logPath, now, {
+					status: "failure",
+					reason: gate.detail,
+					exitCode: gate.exitCode,
+				});
+			}
+			store.describeLock(job.id, runInfo);
+			precheckOutput = gate.output;
+		}
+
 		mkdirSync(path.dirname(logPath), { recursive: true });
 		const piBin = opts.piBin ?? process.env.PI_BIN ?? "pi";
-		const args = buildPiArgs(job, sessionId, now);
+		const args = buildPiArgs(job, sessionId, now, precheckOutput);
 		const result = await spawnPi(piBin, args, job.cwd, logPath, job.timeoutMs, [
 			["wake", wake.detail],
 			["network", netState.detail],
@@ -278,6 +306,35 @@ export async function runJob(
 	} finally {
 		release();
 	}
+}
+
+type Gate =
+	| { kind: "idle"; detail: string }
+	| { kind: "error"; detail: string; exitCode: number | null }
+	| { kind: "run"; output: string };
+
+// Run the job's precheck and record what it found. Idle checks leave no log
+// file; an error or a run starts the execution's log with the check's details.
+async function gateOnPrecheck(job: Job, command: string, logPath: string, timeoutMs = PRECHECK_TIMEOUT_MS): Promise<Gate> {
+	const check = await runPrecheck(command, job.cwd, { PI_CRON_JOB_ID: job.id }, timeoutMs);
+	const secs = `${(check.durationMs / 1000).toFixed(1)}s`;
+	if (check.kind === "idle") return { kind: "idle", detail: `nothing to do (${secs})` };
+
+	mkdirSync(path.dirname(logPath), { recursive: true });
+	const header =
+		`# pi-cron-jobs precheck\n# ${new Date().toISOString()}\n# cwd: ${job.cwd}\n` +
+		`# cmd: ${command}\n# exit ${check.exitCode}${check.timedOut ? " (timed out)" : ""} in ${secs}\n`;
+	const at = new Date().toISOString();
+	if (check.kind === "error") {
+		const detail = precheckErrorReason(check, timeoutMs);
+		appendFileSync(logPath, `${header}\n## stdout\n${check.stdout}\n## stderr\n${check.stderr}\n`);
+		store.writeLastCheck(job.id, { at, result: "error", detail });
+		return { kind: "error", detail, exitCode: check.exitCode };
+	}
+	// The output reaches the log through the prompt in pi's `# cmd:` line.
+	appendFileSync(logPath, `${header}# output appended to the prompt\n\n`);
+	store.writeLastCheck(job.id, { at, result: "run", detail: `work found (${secs})` });
+	return { kind: "run", output: check.stdout };
 }
 
 export interface Outcome {

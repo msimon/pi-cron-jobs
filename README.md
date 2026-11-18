@@ -78,6 +78,27 @@ work is finished. `PI_JOB_ACTION` is optional; it is the prompt **Run action**
 sends into your current session (with the item id the agent needs to close it).
 Failures are never review items: they flag the job as failing instead.
 
+### Prechecks: poll often, pay only when there is work
+
+Starting pi costs a model call before the agent does anything (pi's system prompt and tool list, ~40k tokens, re-cached on every run more than a few minutes apart). A job that polls every 15 minutes and usually finds nothing pays that 50+ times a day. `--precheck` puts a shell command in front of pi that decides whether pi is needed:
+
+| Precheck result | What happens |
+|---|---|
+| exit 0, no output | **idle**: pi is not started, nothing is added to the ledger |
+| exit 0, output | pi runs; the output is appended to the prompt in a `<precheck-output>` block |
+| non-zero exit, or killed after 2 min | a **failed** run with the last stderr line as the reason (so `notify` tells you) |
+
+A crash exits non-zero, so a broken check is reported instead of going quietly idle. The command runs with `sh -c` in the job's `cwd`, with `PI_CRON_JOB_ID` set.
+
+A precheck job treats a run it could not do as idle rather than skipped: a check the Mac slept through, one with no network, or one whose previous run is still in flight is simply caught by the next check. Idle checks leave no ledger entry, so `list` and `show` print the last check (`precheck: last <time> idle — nothing to do (0.4s)`), which is the proof the job is still firing. A **Retry** from `/jobs` on a precheck job runs the check too, and does nothing if it is idle.
+
+```bash
+pi-cron-jobs add --name slack-todos --cron "*/15 8-19 * * 1-5" \
+  --precheck "python3 ~/.agents/skills/slack-todos/scripts/gate.py" \
+  --prompt "File the Slack messages listed below as Marc — Todos rows (slack-todos skill)."
+pi-cron-jobs set slack-todos --precheck ""   # remove it
+```
+
 ## Requirements
 
 - macOS (launchd). Linux cron fallback is on the roadmap.
@@ -157,6 +178,7 @@ pi-cron-jobs status               # launchd load state per job
 | `--timeout 10m` | per-run wall-clock timeout (default 10m) |
 | `--max-runs N` | cap total executions |
 | `--notify failure\|always\|review` | when a run gets your attention (see above) |
+| `--precheck CMD` | shell gate run before pi; no output = skip pi (see above) |
 
 Cron is expanded into launchd `StartCalendarInterval` entries (ranges, lists,
 steps, `*/n` supported). `* * * * *` = every minute; `0 9 * * 1-5` = weekdays 9am.

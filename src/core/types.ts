@@ -49,6 +49,10 @@ export interface Job {
 	timeoutMs: number; // wall-clock per execution
 	completedAt?: string | null; // one-shot jobs: when it fired; unscheduled, kept for /jobs, pruned after 30 days
 	notify?: NotifyPolicy | null; // unset = default for the schedule kind
+	// Shell command run before pi (sh -c, in cwd). Exit 0 with no output = nothing
+	// to do: no pi session, no ledger entry. Exit 0 with output = run pi with that
+	// output appended to the prompt. Non-zero exit or timeout = failure.
+	precheck?: string | null;
 }
 
 export interface Execution {
@@ -78,6 +82,23 @@ export interface RunningExecution {
 	logPath: string;
 	startedAt: string;
 	pid: number;
+}
+
+// The last time a job's precheck ran, written on every check (idle ones too,
+// which leave no ledger entry), so `list`/`show` can prove the job is firing.
+export interface LastCheck {
+	at: string;
+	result: "idle" | "run" | "error";
+	detail: string;
+}
+
+// What runJob returns when the precheck found nothing to do. Not an Execution:
+// it never reaches the ledger, so idle checks cannot flood /jobs.
+export interface IdleCheck {
+	jobId: string;
+	status: "idle";
+	checkedAt: string;
+	detail: string;
 }
 
 export interface AppState {

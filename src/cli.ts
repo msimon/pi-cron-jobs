@@ -13,7 +13,7 @@ import { slugify } from "./core/ids";
 import { getScheduler } from "./scheduler/index";
 import { expandCron } from "./scheduler/cron";
 import { isCompleted, isScheduled, NOTIFY_POLICIES, notifyPolicy } from "./core/jobs";
-import type { Execution, Job, NotifyPolicy, Schedule, ThreadMode } from "./core/types";
+import type { Execution, IdleCheck, Job, NotifyPolicy, Schedule, ThreadMode } from "./core/types";
 
 type Flags = { _: string[]; bools: Set<string>; vals: Map<string, string> };
 
@@ -97,6 +97,7 @@ async function cmdAdd(f: Flags): Promise<void> {
 		maxRuns: maxRunsRaw ? Number(maxRunsRaw) : null,
 		timeoutMs: parseDuration(f.vals.get("timeout"), 600_000),
 		...(notify ? { notify } : {}),
+		...(f.vals.get("precheck") ? { precheck: f.vals.get("precheck") } : {}),
 	};
 	store.upsertJob(job);
 	const scheduler = await getScheduler();
@@ -130,7 +131,7 @@ function parseNotify(raw: string | undefined): NotifyPolicy | undefined {
 
 // Change an existing job in jobs.json, then bring the OS scheduler in line.
 async function cmdSet(f: Flags): Promise<void> {
-	const id = f._[0] ?? die("usage: set <jobId> [--notify P] [--name N] [--prompt P] [--cron EXPR [--tz TZ] | --at ISO] [--cwd DIR] [--model M] [--timeout 10m] [--max-runs N]");
+	const id = f._[0] ?? die("usage: set <jobId> [--notify P] [--name N] [--prompt P] [--cron EXPR [--tz TZ] | --at ISO] [--cwd DIR] [--model M] [--timeout 10m] [--max-runs N] [--precheck CMD]");
 	const job = store.getJob(id) ?? die(`no such job: ${id}`);
 	const cron = f.vals.get("cron");
 	const at = f.vals.get("at");
@@ -145,6 +146,7 @@ async function cmdSet(f: Flags): Promise<void> {
 	if (f.vals.has("model")) next.model = f.vals.get("model") || null;
 	if (f.vals.has("timeout")) next.timeoutMs = parseDuration(f.vals.get("timeout"), job.timeoutMs);
 	if (f.vals.has("max-runs")) next.maxRuns = f.vals.get("max-runs") ? Number(f.vals.get("max-runs")) : null;
+	if (f.vals.has("precheck")) next.precheck = f.vals.get("precheck") || null; // --precheck "" removes it
 	if (cron || at) {
 		next.schedule = parseSchedule(cron, at, f.vals.get("tz"));
 		next.completedAt = null; // a new time re-arms a finished one-shot
@@ -186,8 +188,9 @@ function cmdList(f: Flags): void {
 		const flag = isCompleted(j) ? " (done)" : j.enabled ? "" : " (disabled)";
 		const open = mine.filter((e) => e.review && !reviewDone.has(e.executionId)).length;
 		const inbox = open ? ` · ${open} to review` : "";
+		const check = j.precheck ? `\n  ${describeLastCheck(j.id)}` : "";
 		console.log(
-			`${j.id}${flag}\n  ${j.name}\n  ${describeSchedule(j.schedule)} · notify=${notifyPolicy(j)} · runs=${mine.length} · last=${status}${inbox}`,
+			`${j.id}${flag}\n  ${j.name}\n  ${describeSchedule(j.schedule)} · notify=${notifyPolicy(j)} · runs=${mine.length} · last=${status}${inbox}${check}`,
 		);
 	}
 }
@@ -196,6 +199,7 @@ function cmdShow(f: Flags): void {
 	const id = f._[0] ?? die("usage: show <jobId>");
 	const job = store.getJob(id) ?? die(`no such job: ${id}`);
 	console.log(JSON.stringify(job, null, 2));
+	if (job.precheck) console.log(`\n${describeLastCheck(id)}`);
 	const execs = store.executionsForJob(id).slice(-10);
 	console.log(`\nrecent executions (${execs.length}):`);
 	for (const e of execs) printExecLine(e);
@@ -212,6 +216,13 @@ function cmdExecutions(f: Flags): void {
 	for (const e of execs) printExecLine(e);
 }
 
+// Idle checks leave no ledger entry, so this is the only proof a precheck job
+// is still firing between runs.
+function describeLastCheck(jobId: string): string {
+	const c = store.readLastCheck(jobId);
+	return c ? `precheck: last ${c.at} ${c.result} — ${c.detail}` : "precheck: not run yet";
+}
+
 function printExecLine(e: Execution): void {
 	const warn = e.warning ? " ⚠" : "";
 	const reason = e.reason ? ` — ${e.reason}` : "";
@@ -225,22 +236,28 @@ async function cmdRun(f: Flags): Promise<void> {
 	const ids = f._;
 	if (!ids.length) die("usage: run <jobId> [jobId...]");
 	for (const id of ids) store.getJob(id) ?? die(`no such job: ${id}`);
-	const results: Execution[] = [];
+	const results: Array<Execution | IdleCheck> = [];
 	for (const id of ids) {
 		const exec = await runJob(id);
 		results.push(exec);
 		// one-shot cleanup: after a "once" job fires (not skipped), unschedule it and
 		// mark it completed. It stays in jobs.json (so /jobs can still reach its runs
-		// and conversations) until pruneCompletedJobs drops it after 30 days.
+		// and conversations) until pruneCompletedJobs drops it after 30 days. An idle
+		// precheck counts as fired: it looked, and there was nothing to do.
 		const job = store.getJob(id);
 		if (job && job.schedule.kind === "once" && exec.status !== "skipped") {
 			const scheduler = await getScheduler();
 			scheduler.remove(id);
-			store.upsertJob({ ...job, completedAt: exec.endedAt ?? new Date().toISOString() });
+			const firedAt = exec.status === "idle" ? exec.checkedAt : exec.endedAt;
+			store.upsertJob({ ...job, completedAt: firedAt ?? new Date().toISOString() });
 		}
 		if (f.bools.has("json")) continue;
-		const warn = exec.warning ? " (warning)" : "";
 		const prefix = ids.length > 1 ? `${id}: ` : "";
+		if (exec.status === "idle") {
+			console.log(`${prefix}idle — ${exec.detail}`);
+			continue;
+		}
+		const warn = exec.warning ? " (warning)" : "";
 		console.log(`${prefix}${exec.status}${warn}${exec.reason ? ` — ${exec.reason}` : ""}`);
 		if (exec.status !== "skipped") {
 			console.log(`log: ${exec.logPath}`);
@@ -330,8 +347,9 @@ function usage(): void {
 			"      [--cwd DIR] [--model M] [--isolate] [--tools a,b] [--exclude-tools a,b]",
 			"      [--thread per-execution|continuous] [--timeout 10m] [--max-runs N] [--id SLUG]",
 			"      [--notify failure|always|review]  # default: failure (cron), always (--at)",
+			"      [--precheck CMD]  # shell gate: exit 0 + no output = skip pi; output = run, appended to prompt",
 			"  set <jobId> [--notify P] [--name N] [--prompt P] [--cron EXPR [--tz TZ] | --at ISO]",
-			"      [--cwd DIR] [--model M] [--timeout 10m] [--max-runs N]  # edit + reschedule",
+			"      [--cwd DIR] [--model M] [--timeout 10m] [--max-runs N] [--precheck CMD|\"\"]  # edit + reschedule",
 			"  list [--json]",
 			"  show <jobId>",
 			"  executions <jobId> [--json]",

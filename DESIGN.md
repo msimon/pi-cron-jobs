@@ -162,6 +162,7 @@ This split is what makes "always running pi" true: the OS owns the schedule.
   executions.jsonl     # append-only execution ledger (one JSON object per line)
   state.json           # extension state (lastSeenTs for "since last seen")
   logs/<jobId>/<executionId>.log   # raw stdout+stderr of each execution
+  checks/<jobId>.json  # last precheck result (idle checks leave no other trace)
   launchd/             # generated *.plist files (macOS)
 ```
 
@@ -185,7 +186,8 @@ This split is what makes "always running pi" true: the OS owns the schedule.
   "enabled": true,
   "createdAt": "...",
   "maxRuns": null,
-  "timeoutMs": 600000                  // 10 min default
+  "timeoutMs": 600000,                 // 10 min default
+  "precheck": null                     // optional shell gate run before pi (see §6)
 }
 ```
 
@@ -256,6 +258,15 @@ Append-only JSONL = cheap concurrent writes from headless runs, trivial
    session (the conversation) are kept as the trace.
 ```
 
+- **Precheck (optional, `job.precheck`):** after the wake and network checks and
+  the lock, `sh -c <precheck>` runs in `job.cwd` (2 min cap). Exit 0 with no
+  output = idle: release the lock, write `checks/<jobId>.json`, no ledger entry,
+  no pi. Exit 0 with output = run pi with the output appended to the prompt.
+  Non-zero/timeout = a `failure` record whose log holds the check's output. The
+  lock is taken without run details during the check, so /jobs does not show a
+  run every few minutes; details are added once pi is needed. For a precheck job
+  a dark wake, no network, or an overlapping run is idle, not a ledger skip: a
+  poller catches up on its next check, and recording those would flood /jobs.
 - **Status marker (the soft-failure contract, Q8):** the runner appends a system
   instruction telling the agent to end every run with exactly one line:
   `PI_JOB_STATUS: success` or `PI_JOB_STATUS: failure — <short reason>` (e.g.

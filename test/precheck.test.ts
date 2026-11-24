@@ -78,6 +78,35 @@ test("an idle precheck starts no pi and writes no ledger entry", () => {
 	expect(existsSync(path.join(s.dir, "poll.lock"))).toBe(false);
 });
 
+test("executions --all lists idle checks between runs, oldest first", () => {
+	const s = setup("true");
+	expect(s.run().status).toBe(0); // idle
+	const jobs = JSON.parse(readFileSync(path.join(s.dir, "jobs.json"), "utf8"));
+	jobs[0].precheck = "echo work";
+	writeFileSync(path.join(s.dir, "jobs.json"), JSON.stringify(jobs));
+	expect(s.run().status).toBe(0); // runs pi
+
+	const cli = (...args: string[]) =>
+		spawnSync(process.execPath, [CLI, "executions", "poll", ...args], {
+			encoding: "utf8",
+			env: { ...process.env, PI_CRON_JOBS_DIR: s.dir },
+		});
+	// the history has both checks; the timeline keeps only the idle one, since
+	// the one that found work is the execution itself
+	const history = readFileSync(path.join(s.dir, "checks", "poll.jsonl"), "utf8").trim().split("\n");
+	expect(history.map((l) => JSON.parse(l).result)).toEqual(["idle", "run"]);
+	const timeline = JSON.parse(cli("--all", "--json").stdout);
+	expect(timeline.map((t: any) => t.kind)).toEqual(["check", "execution"]);
+	expect(timeline[0].check).toMatchObject({ result: "idle" });
+	expect(timeline[1].exec).toMatchObject({ status: "success" });
+
+	const text = cli("--all").stdout.trimEnd().split("\n");
+	expect(text[0]).toMatch(/^ {2}\S+ {2}idle — nothing to do \(\d+\.\ds\)$/);
+	expect(text[1]).toContain("success");
+	// without --all: the ledger only, as before
+	expect(JSON.parse(cli("--json").stdout)).toHaveLength(1);
+});
+
 test("precheck output starts pi with the output appended to the prompt", () => {
 	const s = setup("echo '2 new: C1:1.0 C2:2.0'");
 	const res = s.run();

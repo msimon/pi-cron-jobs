@@ -84,13 +84,21 @@ export interface RunningExecution {
 	pid: number;
 }
 
-// The last time a job's precheck ran, written on every check (idle ones too,
-// which leave no ledger entry), so `list`/`show` can prove the job is firing.
+// One precheck, written on every check (idle ones too, which leave no ledger
+// entry): checks/<jobId>.json holds the last one, so `list`/`show` can prove the
+// job is firing, and checks/<jobId>.jsonl keeps a capped history of them.
 export interface LastCheck {
 	at: string;
 	result: "idle" | "run" | "error";
 	detail: string;
 }
+
+// A job's runs and idle checks in one time-ordered list (`executions --all`,
+// /jobs "Show idle checks"). Checks that found work or failed are left out: each
+// already has an execution in the ledger.
+export type TimelineEntry =
+	| { kind: "execution"; at: string; exec: Execution }
+	| { kind: "check"; at: string; check: LastCheck };
 
 // What runJob returns when the precheck found nothing to do. Not an Execution:
 // it never reaches the ledger, so idle checks cannot flood /jobs.

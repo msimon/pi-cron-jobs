@@ -12,10 +12,11 @@ import {
 	openSync,
 	closeSync,
 	unlinkSync,
+	statSync,
 } from "node:fs";
 import path from "node:path";
 import * as paths from "./paths";
-import type { AppState, Execution, Job, LastCheck, RunningExecution } from "./types";
+import type { AppState, Execution, Job, LastCheck, RunningExecution, TimelineEntry } from "./types";
 import { expiredCompletedJobs } from "./jobs";
 
 function ensureRoot(): void {
@@ -106,13 +107,20 @@ export function countExecutions(jobId: string): number {
 	return executionsForJob(jobId).length;
 }
 
-// ---- last precheck ----
-// One small file per job, rewritten on every check. Kept out of state.json: the
-// extension read-modify-writes that file, and a check every few minutes would
-// race it and drop review/ignore marks.
+// ---- precheck results ----
+// checks/<jobId>.json is the last check, rewritten every time; checks/<jobId>.jsonl
+// is the history, appended every time and cut back to the newest
+// CHECK_HISTORY_KEEP once it grows past CHECK_HISTORY_MAX_BYTES (a 15-minute
+// poller keeps about two months). Both stay out of state.json: the extension
+// read-modify-writes that file, and a check every few minutes would race it and
+// drop review/ignore marks.
+
+const CHECK_HISTORY_KEEP = 2000;
+const CHECK_HISTORY_MAX_BYTES = 512 * 1024;
 
 export function writeLastCheck(jobId: string, check: LastCheck): void {
 	atomicWrite(paths.checkFile(jobId), `${JSON.stringify(check)}\n`);
+	appendCheckHistory(jobId, check);
 }
 
 export function readLastCheck(jobId: string): LastCheck | null {
@@ -121,6 +129,48 @@ export function readLastCheck(jobId: string): LastCheck | null {
 	} catch {
 		return null;
 	}
+}
+
+// Exported with its limits for tests; runs call it through writeLastCheck.
+export function appendCheckHistory(
+	jobId: string,
+	check: LastCheck,
+	limits = { maxBytes: CHECK_HISTORY_MAX_BYTES, keep: CHECK_HISTORY_KEEP },
+): void {
+	const file = paths.checkHistoryFile(jobId);
+	mkdirSync(path.dirname(file), { recursive: true });
+	appendFileSync(file, `${JSON.stringify(check)}\n`);
+	if (statSync(file).size <= limits.maxBytes) return;
+	const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+	atomicWrite(file, `${lines.slice(-limits.keep).join("\n")}\n`);
+}
+
+// Oldest first, like the ledger.
+export function readCheckHistory(jobId: string): LastCheck[] {
+	const file = paths.checkHistoryFile(jobId);
+	if (!existsSync(file)) return [];
+	const out: LastCheck[] = [];
+	for (const line of readFileSync(file, "utf8").split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			out.push(JSON.parse(line) as LastCheck);
+		} catch {
+			// skip corrupt line
+		}
+	}
+	return out;
+}
+
+// A job's executions and idle checks, oldest first. See TimelineEntry.
+export function timelineForJob(jobId: string): TimelineEntry[] {
+	const entries: TimelineEntry[] = [
+		...executionsForJob(jobId).map((exec) => ({ kind: "execution" as const, at: exec.startedAt, exec })),
+		...readCheckHistory(jobId)
+			.filter((c) => c.result === "idle")
+			.map((check) => ({ kind: "check" as const, at: check.at, check })),
+	];
+	// stable: ties keep the ledger-before-checks order
+	return entries.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 }
 
 // ---- state ----

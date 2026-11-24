@@ -13,7 +13,7 @@ import path from "node:path";
 import * as paths from "../src/core/paths";
 import * as store from "../src/core/store";
 import * as launchd from "../src/scheduler/launchd";
-import type { Execution, Job, RunningExecution } from "../src/core/types";
+import type { Execution, Job, LastCheck, RunningExecution, TimelineEntry } from "../src/core/types";
 import { interruptKind } from "../src/core/outcome";
 import { filterJobs, isCompleted, isScheduled, JOB_TABS } from "../src/core/jobs";
 import { canUseTabs, tabbedSelect, type TabRow } from "./tabbed-select";
@@ -294,45 +294,78 @@ async function openJobsMenu(ctx: any): Promise<void> {
 
 const EXEC_PAGE_SIZE = 15;
 
-async function openExecutionsMenu(ctx: any, job: Job, offset = 0): Promise<void> {
-	const all = store.executionsForJob(job.id).slice().reverse(); // newest first
+function idleCheckLabel(c: LastCheck): string {
+	return `${fmtLocal(c.at)}  · idle — ${c.detail}`;
+}
+
+// The job's runs, newest first. A precheck job also gets a toggle that mixes in
+// its idle checks (the runs that found nothing and started no pi), so you can see
+// it firing between executions. Idle rows are inert: picking one re-shows the page.
+async function openExecutionsMenu(
+	ctx: any,
+	job: Job,
+	offset = 0,
+	showIdle?: boolean,
+): Promise<void> {
+	const execs = store.executionsForJob(job.id);
+	const idleCount = job.precheck
+		? store.readCheckHistory(job.id).filter((c) => c.result === "idle").length
+		: 0;
 	const running = store.runningExecutions().find((r) => r.jobId === job.id);
-	if (!all.length && !running) {
+	if (!execs.length && !idleCount && !running) {
 		ctx.ui.notify(`"${job.name}" has not run yet.`, "info");
 		return;
 	}
+	// A precheck job that has only ever been idle opens on its checks.
+	const withIdle = idleCount > 0 && (showIdle ?? !execs.length);
+	const all: TimelineEntry[] = (
+		withIdle
+			? store.timelineForJob(job.id)
+			: execs.map((exec) => ({ kind: "execution" as const, at: exec.startedAt, exec }))
+	).reverse(); // newest first
 	const pageCount = Math.max(1, Math.ceil(all.length / EXEC_PAGE_SIZE));
 	const start = Math.min(Math.max(0, offset), (pageCount - 1) * EXEC_PAGE_SIZE);
 	const page = all.slice(start, start + EXEC_PAGE_SIZE);
 	const ignored = store.readIgnoredExecutions();
 	const reviewDone = store.readReviewDone();
-	const labels = page.map((e) => execLabel(e, ignored, reviewDone));
+	const labels = page.map((t) =>
+		t.kind === "execution" ? execLabel(t.exec, ignored, reviewDone) : idleCheckLabel(t.check),
+	);
 	// The run in flight sits above the newest finished one, on the first page.
 	const RUNNING =
 		running && start === 0
 			? `${fmtLocal(running.startedAt)}  ▶ running · ${fmtElapsed(running.startedAt)} — enter to watch`
 			: undefined;
+	const TOGGLE = idleCount
+		? withIdle
+			? "◌ Hide idle checks"
+			: `◌ Show idle checks (${idleCount})`
+		: undefined;
 	const PREV = "↑ previous page (newer)";
 	const NEXT = "↓ next page (older)";
 	const menu = [
 		...(RUNNING ? [RUNNING] : []),
+		...(TOGGLE ? [TOGGLE] : []),
 		...(start > 0 ? [PREV] : []),
 		...labels,
 		...(start + EXEC_PAGE_SIZE < all.length ? [NEXT] : []),
 	];
 	const pageNum = Math.floor(start / EXEC_PAGE_SIZE) + 1;
-	const title = `Executions of "${job.name}" — page ${pageNum}/${pageCount}:`;
+	const what = withIdle ? "Runs and idle checks" : "Executions";
+	const title = `${what} of "${job.name}" — page ${pageNum}/${pageCount}:`;
 	const choice = await ctx.ui.select(title, menu);
 	if (!choice) return;
 	if (choice === RUNNING && running) {
 		await watchRun(ctx, job, running);
-		return openExecutionsMenu(ctx, job, start); // back to the list, now with its result if it ended
+		return openExecutionsMenu(ctx, job, start, withIdle); // back to the list, now with its result if it ended
 	}
-	if (choice === PREV) return openExecutionsMenu(ctx, job, start - EXEC_PAGE_SIZE);
-	if (choice === NEXT) return openExecutionsMenu(ctx, job, start + EXEC_PAGE_SIZE);
-	const exec = page[labels.indexOf(choice)];
-	if (!exec) return;
-	await openExecutionActions(ctx, job, exec, start);
+	if (choice === TOGGLE) return openExecutionsMenu(ctx, job, 0, !withIdle);
+	if (choice === PREV) return openExecutionsMenu(ctx, job, start - EXEC_PAGE_SIZE, withIdle);
+	if (choice === NEXT) return openExecutionsMenu(ctx, job, start + EXEC_PAGE_SIZE, withIdle);
+	const picked = page[labels.indexOf(choice)];
+	if (!picked) return;
+	if (picked.kind === "check") return openExecutionsMenu(ctx, job, start, withIdle);
+	await openExecutionActions(ctx, job, picked.exec, start, withIdle);
 }
 
 // Open the read-only live view of a run in flight (TUI only).
@@ -368,6 +401,7 @@ async function openExecutionActions(
 	job: Job,
 	exec: Execution,
 	offset = 0,
+	showIdle?: boolean,
 ): Promise<void> {
 	const ignored = store.readIgnoredExecutions();
 	const isIgnored = ignored.has(exec.executionId);
@@ -410,7 +444,7 @@ async function openExecutionActions(
 		);
 		renderStatus(ctx);
 		// Back to the list so several stale failures can be cleared in one pass.
-		return openExecutionsMenu(ctx, job, offset);
+		return openExecutionsMenu(ctx, job, offset, showIdle);
 	}
 	await resumeExecution(ctx, job, exec);
 }

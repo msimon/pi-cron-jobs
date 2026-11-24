@@ -90,7 +90,7 @@ Starting pi costs a model call before the agent does anything (pi's system promp
 
 A crash exits non-zero, so a broken check is reported instead of going quietly idle. The command runs with `sh -c` in the job's `cwd`, with `PI_CRON_JOB_ID` set.
 
-A precheck job treats a run it could not do as idle rather than skipped: a check the Mac slept through, one with no network, or one whose previous run is still in flight is simply caught by the next check. Idle checks leave no ledger entry, so `list` and `show` print the last check (`precheck: last <time> idle — nothing to do (0.4s)`), which is the proof the job is still firing. A **Retry** from `/jobs` on a precheck job runs the check too, and does nothing if it is idle.
+A precheck job treats a run it could not do as idle rather than skipped: a check the Mac slept through, one with no network, or one whose previous run is still in flight is simply caught by the next check. Idle checks leave no ledger entry, so `list` and `show` print the last check (`precheck: last <time> idle — nothing to do (0.4s)`), which is the proof the job is still firing. Every check is also kept in a capped history (`checks/<jobId>.jsonl`, about the last 2000): `pi-cron-jobs executions <jobId> --all` lists the idle checks between the runs, and in `/jobs` a precheck job's run list has a **Show idle checks** row that mixes them in. A **Retry** from `/jobs` on a precheck job runs the check too, and does nothing if it is idle.
 
 ```bash
 pi-cron-jobs add --name slack-todos --cron "*/15 8-19 * * 1-5" \
@@ -151,7 +151,7 @@ pi-cron-jobs add --name "Renew cert" --prompt "Renew the TLS cert and verify." \
 
 pi-cron-jobs list                 # all jobs + last status
 pi-cron-jobs show <jobId>         # job detail + recent executions
-pi-cron-jobs executions <jobId>   # full run history
+pi-cron-jobs executions <jobId>   # full run history (--all: with idle prechecks)
 pi-cron-jobs run <jobId>          # run now (also what launchd calls)
 pi-cron-jobs resume               # open the cron-session picker
 pi-cron-jobs resume <executionId> # print the command for one execution

@@ -162,7 +162,8 @@ This split is what makes "always running pi" true: the OS owns the schedule.
   executions.jsonl     # append-only execution ledger (one JSON object per line)
   state.json           # extension state (lastSeenTs for "since last seen")
   logs/<jobId>/<executionId>.log   # raw stdout+stderr of each execution
-  checks/<jobId>.json  # last precheck result (idle checks leave no other trace)
+  checks/<jobId>.json  # last precheck result
+  checks/<jobId>.jsonl # precheck history, capped (the only trace of idle checks)
   launchd/             # generated *.plist files (macOS)
 ```
 
@@ -260,13 +261,16 @@ Append-only JSONL = cheap concurrent writes from headless runs, trivial
 
 - **Precheck (optional, `job.precheck`):** after the wake and network checks and
   the lock, `sh -c <precheck>` runs in `job.cwd` (2 min cap). Exit 0 with no
-  output = idle: release the lock, write `checks/<jobId>.json`, no ledger entry,
+  output = idle: release the lock, write `checks/<jobId>.json` and append to
+  `checks/<jobId>.jsonl` (cut back to the newest 2000 past 512 KB), no ledger entry,
   no pi. Exit 0 with output = run pi with the output appended to the prompt.
   Non-zero/timeout = a `failure` record whose log holds the check's output. The
   lock is taken without run details during the check, so /jobs does not show a
   run every few minutes; details are added once pi is needed. For a precheck job
   a dark wake, no network, or an overlapping run is idle, not a ledger skip: a
   poller catches up on its next check, and recording those would flood /jobs.
+  The history is read only on request: `executions --all` and the /jobs "Show
+  idle checks" toggle merge its idle entries into the run list by time.
 - **Status marker (the soft-failure contract, Q8):** the runner appends a system
   instruction telling the agent to end every run with exactly one line:
   `PI_JOB_STATUS: success` or `PI_JOB_STATUS: failure — <short reason>` (e.g.

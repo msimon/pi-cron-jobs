@@ -17,7 +17,7 @@ import type { Execution, IdleCheck, Job, NotifyPolicy, Schedule, ThreadMode } fr
 
 type Flags = { _: string[]; bools: Set<string>; vals: Map<string, string> };
 
-const BOOL_FLAGS = new Set(["isolate", "json"]);
+const BOOL_FLAGS = new Set(["isolate", "json", "all"]);
 
 function parseArgs(argv: string[]): Flags {
 	const f: Flags = { _: [], bools: new Set(), vals: new Map() };
@@ -205,9 +205,22 @@ function cmdShow(f: Flags): void {
 	for (const e of execs) printExecLine(e);
 }
 
+// --all adds the idle prechecks between runs, which leave no ledger entry.
 function cmdExecutions(f: Flags): void {
-	const id = f._[0] ?? die("usage: executions <jobId>");
+	const id = f._[0] ?? die("usage: executions <jobId> [--all] [--json]");
 	store.getJob(id) ?? die(`no such job: ${id}`);
+	if (f.bools.has("all")) {
+		const timeline = store.timelineForJob(id);
+		if (f.bools.has("json")) {
+			console.log(JSON.stringify(timeline, null, 2));
+			return;
+		}
+		for (const t of timeline) {
+			if (t.kind === "execution") printExecLine(t.exec);
+			else console.log(`  ${t.at}  idle — ${t.check.detail}`);
+		}
+		return;
+	}
 	const execs = store.executionsForJob(id);
 	if (f.bools.has("json")) {
 		console.log(JSON.stringify(execs, null, 2));
@@ -352,7 +365,7 @@ function usage(): void {
 			"      [--cwd DIR] [--model M] [--timeout 10m] [--max-runs N] [--precheck CMD|\"\"]  # edit + reschedule",
 			"  list [--json]",
 			"  show <jobId>",
-			"  executions <jobId> [--json]",
+			"  executions <jobId> [--all] [--json]  # --all: include idle prechecks",
 			"  run <jobId> [jobId...] [--json]  # several ids run one after the other",
 			"  rm <jobId>",
 			"  resume [executionId]       # open cron session picker, or print command for one execution",

@@ -2,7 +2,7 @@
 
 Schedule **headless [pi](https://pi.dev) runs** — at a precise date or on a recurring
 cron schedule — that fire from the OS even when no pi session is open. Then **list**
-your jobs, get **notified** when one ran (or failed) the next time you open pi, and
+your jobs, see at a glance when one is **failing** (status bar) or left you something to **review**, and
 **resume the conversation** any run produced.
 
 Unlike in-session pi schedulers, jobs here run via the real OS scheduler (launchd),
@@ -55,9 +55,11 @@ Each job has a `notify` setting that decides when a run gets your attention:
 
 | `--notify` | You hear about a run when… | Good for |
 |---|---|---|
-| `failure` (default for `--cron`) | it fails, times out, or is skipped by sleep / no network | room booking, backups |
+| `failure` (default for `--cron`) | it fails or times out | room booking, backups |
 | `always` (default for `--at`) | it ran at all | one-shots |
 | `review` | the agent says something needs you | email triage, standup extraction |
+
+Failures never pop up. The status bar counts jobs whose latest run failed or timed out (`cron: 7 · 1 failing ⚠️`), and `/jobs` flags them with ⚠. Runs that did not happen because the Mac was asleep (DarkWake), slept mid-run or had no network are **missed**, not failing: they are only flagged in `/jobs`, where **Retry all** re-runs them.
 
 For `review` and `always` jobs the closing block the runner asks for grows two
 optional lines before the status (for `always`, the review line is mandatory on

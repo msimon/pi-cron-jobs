@@ -298,15 +298,16 @@ notification — it can't, since often no pi is open. So:
 execution ──append──▶ executions.jsonl ──watch/read──▶ extension ──▶ you
 ```
 
-- **`session_start` (no toast):** extension reads `executions.jsonl`, diffs against
-  `state.json.lastSeenTs`, prints **one inline notice**:
-  `⏰ 3 scheduled runs since you were last here — 1 failed (morning-triage). /jobs`
-  then advances lastSeen. Plain printed line, not an interrupting popup.
-- **Live while chatting:** extension `fs.watch`es (or polls) `executions.jsonl`;
-  a new line landing mid-conversation refreshes the widget (no toast, per Q7).
+- **`session_start`:** the only notice is the review inbox
+  (`📥 2 to review: … /jobs`), repeated every session until the items are done.
+  Failures and missed runs do not pop up (2026-12: they were noise in every
+  window); the extension then advances `state.json.lastSeenTs`.
+- **Live while chatting:** the extension polls `executions.jsonl` every 5s and
+  announces new review items; failures only refresh the badge.
 - **Status-line widget (always on):** persistent footer badge
-  `⏰ jobs: 5 active · 1 failed ⚠`. The ambient status line, refreshed as
-  executions land. Hidden when no jobs exist.
+  `cron: 7 ● · 1 failing ⚠️` — scheduled jobs, `●` while a run is in flight,
+  and jobs whose latest run failed or timed out. Missed runs (DarkWake, slept,
+  offline) are not counted; `/jobs` flags them. Hidden when no jobs exist.
 
 ---
 

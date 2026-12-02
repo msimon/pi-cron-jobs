@@ -111,22 +111,17 @@ test("registers the /jobs command", () => {
 	expect(typeof commands.jobs.handler).toBe("function");
 });
 
-test("session_start notifies about failures since last seen and sets status", async () => {
+test("session_start: a failure shows in the status bar, with no pop-up", async () => {
 	store.writeState({ lastSeenTs: "2026-06-23T06:00:00Z" });
 	const cap: Captured = { notify: [], status: [] };
 	const { handlers } = wire();
 	await handlers.session_start!({}, fakeCtx(cap));
 
-	// one notice mentioning the failure
-	expect(cap.notify.length).toBe(1);
-	expect(cap.notify[0]![0]).toContain("failed");
-	expect(cap.notify[0]![0]).toContain("triage");
-	expect(cap.notify[0]![1]).toBe("warning");
+	expect(cap.notify).toEqual([]);
 
 	// status badge shows the failing job
 	const status = cap.status.find((s) => typeof s === "string");
-	expect(status).toContain("cron: 1");
-	expect(status).toContain("failing");
+	expect(status).toBe("cron: 1 · 1 failing ⚠️");
 
 	// lastSeen advanced past the newest execution
 	expect(store.readState().lastSeenTs).toBe("2026-06-23T08:00:30Z");
@@ -180,18 +175,16 @@ test("ignoring a failed execution clears it from the badge and the notice", asyn
 	expect(store.readState().ignoredExecutionIds).toEqual(["e2"]);
 	expect(cap.notify.some(([msg]) => msg.includes("no longer counts as failing"))).toBe(true);
 
-	// the failure no longer drives the badge or the session-start warning
-	store.writeState({ ...store.readState(), lastSeenTs: "2026-06-23T06:00:00Z" });
+	// the failure no longer drives the badge
 	const after: Captured = { notify: [], status: [] };
 	const { handlers } = wire();
 	await handlers.session_start!({}, fakeCtx(after));
 
-	expect(after.notify.some(([msg]) => msg.includes("failed"))).toBe(false);
 	expect(after.status.find((s) => typeof s === "string")).not.toContain("failing");
 	await handlers.session_shutdown!({}, fakeCtx(after));
 });
 
-test("un-ignoring a failed execution brings the warning back", async () => {
+test("un-ignoring a failed execution brings it back into the badge", async () => {
 	const cap: Captured = { notify: [], status: [] };
 	const { commands } = wire();
 	const ctx = scriptedCtx(cap, [
@@ -203,63 +196,37 @@ test("un-ignoring a failed execution brings the warning back", async () => {
 
 	expect(store.readState().ignoredExecutionIds).toEqual([]);
 
-	store.writeState({ ...store.readState(), lastSeenTs: "2026-06-23T06:00:00Z" });
 	const after: Captured = { notify: [], status: [] };
 	const { handlers } = wire();
 	await handlers.session_start!({}, fakeCtx(after));
-	expect(after.notify.some(([msg]) => msg.includes("failed"))).toBe(true);
+	expect(after.status.find((s) => typeof s === "string")).toContain("1 failing");
 	await handlers.session_shutdown!({}, fakeCtx(after));
 });
 
-test("session_start warns about dark-wake skips alongside failures", async () => {
-	store.appendExecution({
-		jobId: "triage",
-		executionId: "e3",
-		sessionId: "triage__e3",
-		startedAt: "2026-06-24T07:00:00Z",
-		endedAt: "2026-06-24T07:00:01Z",
-		exitCode: null,
-		status: "skipped",
-		reason: "dark wake — last sleep: Maintenance Sleep",
-		warning: false,
-		logPath: "x",
-	});
+test("missed runs (dark wake, offline) pop nothing up and do not count as failing", async () => {
+	const missed = (executionId: string, startedAt: string, reason: string) =>
+		store.appendExecution({
+			jobId: "triage",
+			executionId,
+			sessionId: `triage__${executionId}`,
+			startedAt,
+			endedAt: startedAt,
+			exitCode: null,
+			status: "skipped",
+			reason,
+			warning: false,
+			logPath: "x",
+		});
+	missed("e3", "2026-06-24T07:00:00Z", "dark wake — last sleep: Maintenance Sleep");
+	missed("e3b", "2026-06-24T09:00:00Z", "offline — api.anthropic.com:443 unreachable for 90s");
 	store.writeState({ lastSeenTs: "2026-06-24T06:00:00Z" });
 
 	const cap: Captured = { notify: [], status: [] };
 	const { handlers } = wire();
 	await handlers.session_start!({}, fakeCtx(cap));
 
-	expect(cap.notify.length).toBe(1);
-	const [msg, level] = cap.notify[0]!;
-	expect(level).toBe("warning");
-	expect(msg).toContain("skipped, Mac was asleep");
-	expect(msg).toContain("triage");
-	await handlers.session_shutdown!({}, fakeCtx(cap));
-});
-
-test("session_start warns about offline skips", async () => {
-	store.appendExecution({
-		jobId: "triage",
-		executionId: "e3b",
-		sessionId: "triage__e3b",
-		startedAt: "2026-06-24T09:00:00Z",
-		endedAt: "2026-06-24T09:01:30Z",
-		exitCode: null,
-		status: "skipped",
-		reason: "offline — api.anthropic.com:443 unreachable for 90s",
-		warning: false,
-		logPath: "x",
-	});
-	store.writeState({ lastSeenTs: "2026-06-24T08:00:00Z" });
-
-	const cap: Captured = { notify: [], status: [] };
-	const { handlers } = wire();
-	await handlers.session_start!({}, fakeCtx(cap));
-
-	const [msg, level] = cap.notify[0]!;
-	expect(level).toBe("warning");
-	expect(msg).toContain("skipped, no network");
+	expect(cap.notify).toEqual([]);
+	expect(cap.status.find((s) => typeof s === "string")).toBe("cron: 1");
 	await handlers.session_shutdown!({}, fakeCtx(cap));
 });
 
@@ -589,7 +556,7 @@ test("cron_review_done with no id closes the item of the current conversation", 
 	expect(store.openReviews().map((e) => e.executionId)).not.toContain("r2");
 });
 
-test("live: a window announces new failures and review items, and stays quiet otherwise", () => {
+test("live: a window announces new review items only; failures stay in the status bar", () => {
 	const since = "2026-11-12T00:00:00Z";
 	reviewExec("r3", "2026-11-12T10:00:00Z");
 	reviewExec("q1", "2026-11-12T10:01:00Z", { review: null, action: null }); // quiet success
@@ -609,7 +576,6 @@ test("live: a window announces new failures and review items, and stays quiet ot
 	const next = extMod.announceNewRuns(fakeCtx(cap), since);
 	expect(cap.notify).toEqual([
 		["📥 Mail triage — 3 emails to answer. /jobs", "info"],
-		["⏰ Triage — failure: no room available. /jobs", "warning"],
 	]);
 	expect(next).toBe("2026-11-12T10:02:30Z");
 	expect(store.readState().lastSeenTs).toBe("2026-11-12T10:02:30Z");

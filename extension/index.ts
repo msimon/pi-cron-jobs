@@ -1,7 +1,7 @@
 // pi-cron-jobs — pi extension (surface 3, in-pi UX).
 // Reads the same files the wrapper writes: lists jobs + executions, notifies at
-// session_start and live (every POLL_MS) about runs that failed or asked for a
-// review, keeps the status-line badge and review inbox segment, resumes the
+// session_start and live (every POLL_MS) about runs that asked for a review,
+// keeps the status-line badge ("N failing") and review inbox segment, resumes the
 // conversation an execution produced, and gives the agent cron_review_done.
 //
 // ctx/pi are typed loosely (any) like other pi extensions to avoid depending on
@@ -102,35 +102,13 @@ function advanceLastSeen(ts: string): void {
 	if (ts && (!state.lastSeenTs || ts > state.lastSeenTs)) store.writeState({ ...state, lastSeenTs: ts });
 }
 
-// Session start: what went wrong while you were away, and what is waiting for
-// you. Quiet runs (notify = failure, all ok) say nothing.
+// Session start: what is waiting for you in the review inbox. Failures do not
+// pop up: they show as "N failing" in the status bar, and missed runs (Mac
+// asleep, offline) only in /jobs.
 function notifySinceLastSeen(ctx: any): void {
 	if (!ctx?.hasUI) return;
 	const execs = store.readExecutions();
 	if (!execs.length) return;
-	const state = store.readState();
-	const since = state.lastSeenTs;
-
-	if (since) {
-		const ignored = store.readIgnoredExecutions();
-		const fresh = execs.filter((e) => (e.endedAt ?? e.startedAt) > since);
-		const jobNames = (list: Execution[]) => [...new Set(list.map((e) => e.jobId))].join(", ");
-		const fails = fresh.filter((e) => isFailed(e, ignored));
-		const unseen = fresh.filter((e) => !ignored.has(e.executionId));
-		const asleep = unseen.filter((e) => interruptKind(e) === "asleep");
-		const offline = unseen.filter((e) => interruptKind(e) === "offline");
-
-		const parts: string[] = [];
-		if (fails.length) parts.push(`${fails.length} failed (${jobNames(fails)})`);
-		if (asleep.length) parts.push(`${asleep.length} skipped, Mac was asleep (${jobNames(asleep)})`);
-		if (offline.length) parts.push(`${offline.length} skipped, no network (${jobNames(offline)})`);
-		if (parts.length) {
-			ctx.ui.notify(
-				`⏰ ${fresh.length} scheduled run(s) since last visit — ${parts.join("; ")}. /jobs`,
-				"warning",
-			);
-		}
-	}
 
 	// Re-announced every session until done, like a review file left open.
 	const open = store.openReviews();
@@ -139,27 +117,22 @@ function notifySinceLastSeen(ctx: any): void {
 		ctx.ui.notify(`📥 ${open.length} to review: ${items}. /jobs`, "info");
 	}
 
-	// advance the marker (silently on first ever run)
+	// advance the shared marker
 	advanceLastSeen(latestTs(execs) || new Date().toISOString());
 }
 
-// While a window is open: announce runs that finished since `since`, according
-// to their job's notify setting (failures always; review items when raised).
+// While a window is open: announce review items raised by runs that finished
+// since `since`. Failures stay silent here too (the status bar counts them).
 // Returns the new high-water mark for this window.
 export function announceNewRuns(ctx: any, since: string): string {
 	const execs = store.readExecutions();
 	const fresh = execs.filter((e) => (e.endedAt ?? e.startedAt) > since);
 	if (!fresh.length) return since;
 	if (ctx?.hasUI) {
-		const ignored = store.readIgnoredExecutions();
 		const done = store.readReviewDone();
 		for (const e of fresh) {
-			const name = jobName(e.jobId);
-			if (needsRetry(e, ignored)) {
-				const reason = e.reason ? `: ${e.reason}` : "";
-				ctx.ui.notify(`⏰ ${name} — ${e.status}${reason}. /jobs`, "warning");
-			} else if (e.review && !done.has(e.executionId)) {
-				ctx.ui.notify(`📥 ${name} — ${e.review}. /jobs`, "info");
+			if (e.review && !done.has(e.executionId)) {
+				ctx.ui.notify(`📥 ${jobName(e.jobId)} — ${e.review}. /jobs`, "info");
 			}
 		}
 	}

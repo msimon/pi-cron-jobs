@@ -271,6 +271,19 @@ Append-only JSONL = cheap concurrent writes from headless runs, trivial
   poller catches up on its next check, and recording those would flood /jobs.
   The history is read only on request: `executions --all` and the /jobs "Show
   idle checks" toggle merge its idle entries into the run list by time.
+- **retryMissed (opt-in, per job, max wait in ms):** instead of recording a
+  DarkWake/offline skip, the wrapper takes the job's lock (marked
+  `waitingSince`, so /jobs shows "waiting", not "running") and re-checks wake
+  state and network every 30s. The process is frozen while the Mac sleeps, so
+  this costs nothing; the first full wake starts pi. A run that ends as a
+  slept/offline skip is re-run the same way, MAX_ATTEMPTS (3) in all. The wait
+  stops at the max wait or a minute before the next cron run (computed with
+  launchd's AND semantics), since launchd will not start a job whose previous
+  instance is still alive. Chosen over a periodic sweeper agent or retrying
+  from an open pi window: no extra plist, works with no pi open, and one
+  process per missed run means no duplicate retries to coordinate. Ignored for
+  precheck jobs. A run that waited is dated when pi starts and carries
+  `retryNote` ("waited 3h10 (Mac asleep)", "attempt 2/3").
 - **Status marker (the soft-failure contract, Q8):** the runner appends a system
   instruction telling the agent to end every run with exactly one line:
   `PI_JOB_STATUS: success` or `PI_JOB_STATUS: failure — <short reason>` (e.g.

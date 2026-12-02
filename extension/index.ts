@@ -83,7 +83,8 @@ function renderStatus(ctx: any): void {
 	const active = jobs.filter(isScheduled).length;
 	const failing = jobs.filter((j) => isFailed(last.get(j.id), ignored)).length;
 	const warn = failing > 0 ? ` · ${failing} failing ⚠️` : "";
-	const running = store.runningExecutions().length > 0 ? " ●" : "";
+	// ● = pi is running; a wrapper waiting for a full wake does not count.
+	const running = store.runningExecutions().some((r) => !r.waitingSince) ? " ●" : "";
 	ctx.ui.setStatus(STATUS_KEY, `cron: ${active}${running}${warn}`);
 	ctx.ui.setStatus(REVIEW_STATUS_KEY, reviewStatusText(store.openReviews()));
 }
@@ -167,7 +168,7 @@ function jobLabel(
 	running?: RunningExecution,
 ): string {
 	const status = running
-		? `▶ running ${fmtElapsed(running.startedAt)}`
+		? runningLabel(running)
 		: last
 			? last.status
 			: "never run";
@@ -181,9 +182,17 @@ function jobLabel(
 function execLabel(e: Execution, ignored?: Set<string>, reviewDone?: Set<string>): string {
 	const reason = e.reason ? ` — ${e.reason}` : "";
 	const warn = e.warning ? " ⚠" : "";
+	const retry = e.retryNote ? ` · ⟳ ${e.retryNote}` : "";
 	const muted = ignored?.has(e.executionId) ? " · ignored" : "";
 	const review = e.review ? ` · 📥 ${e.review}${reviewDone?.has(e.executionId) ? " (done)" : ""}` : "";
-	return `${fmtLocal(e.startedAt)}  ${e.status}${warn}${reason}${muted}${review}`;
+	return `${fmtLocal(e.startedAt)}  ${e.status}${warn}${reason}${retry}${muted}${review}`;
+}
+
+// A run in flight, or a retryMissed wrapper still waiting for a full wake.
+function runningLabel(run: RunningExecution): string {
+	return run.waitingSince
+		? `⏸ waiting for wake since ${fmtLocal(run.waitingSince)}`
+		: `▶ running ${fmtElapsed(run.startedAt)}`;
 }
 
 function reviewLabel(e: Execution): string {
@@ -304,10 +313,13 @@ async function openExecutionsMenu(
 	const labels = page.map((t) =>
 		t.kind === "execution" ? execLabel(t.exec, ignored, reviewDone) : idleCheckLabel(t.check),
 	);
-	// The run in flight sits above the newest finished one, on the first page.
+	// The run in flight sits above the newest finished one, on the first page. A
+	// wrapper waiting for a full wake has nothing to watch yet: its row is inert.
 	const RUNNING =
 		running && start === 0
-			? `${fmtLocal(running.startedAt)}  ▶ running · ${fmtElapsed(running.startedAt)} — enter to watch`
+			? running.waitingSince
+				? `${fmtLocal(running.waitingSince)}  ⏸ waiting for a full wake (retry-missed), then runs`
+				: `${fmtLocal(running.startedAt)}  ▶ running · ${fmtElapsed(running.startedAt)} — enter to watch`
 			: undefined;
 	const TOGGLE = idleCount
 		? withIdle
@@ -328,6 +340,7 @@ async function openExecutionsMenu(
 	const title = `${what} of "${job.name}" — page ${pageNum}/${pageCount}:`;
 	const choice = await ctx.ui.select(title, menu);
 	if (!choice) return;
+	if (choice === RUNNING && running?.waitingSince) return openExecutionsMenu(ctx, job, start, withIdle);
 	if (choice === RUNNING && running) {
 		await watchRun(ctx, job, running);
 		return openExecutionsMenu(ctx, job, start, withIdle); // back to the list, now with its result if it ended
@@ -438,6 +451,14 @@ function resolveRunnerBin(): string | null {
 
 // Re-run the job in a detached wrapper process; this pi session stays put.
 async function retryJob(ctx: any, job: Job): Promise<void> {
+	const waiting = runningByJob().get(job.id)?.waitingSince;
+	if (waiting) {
+		ctx.ui.notify(
+			`"${job.name}" is already waiting for a full wake (since ${fmtLocal(waiting)}); it runs as soon as the Mac is awake and online.`,
+			"info",
+		);
+		return;
+	}
 	const bin = resolveRunnerBin();
 	if (!bin) {
 		ctx.ui.notify(`Wrapper binary not found — retry manually: pi-cron-jobs run ${job.id}`, "warning");

@@ -59,7 +59,7 @@ Each job has a `notify` setting that decides when a run gets your attention:
 | `always` (default for `--at`) | it ran at all | one-shots |
 | `review` | the agent says something needs you | email triage, standup extraction |
 
-Failures never pop up. The status bar counts jobs whose latest run failed or timed out (`cron: 7 · 1 failing ⚠️`), and `/jobs` flags them with ⚠. Runs that did not happen because the Mac was asleep (DarkWake), slept mid-run or had no network are **missed**, not failing: they are only flagged in `/jobs`, where **Retry all** re-runs them.
+Failures never pop up. The status bar counts jobs whose latest run failed or timed out (`cron: 7 · 1 failing ⚠️`), and `/jobs` flags them with ⚠. Runs that did not happen because the Mac was asleep (DarkWake), slept mid-run or had no network are **missed**, not failing: they are only flagged in `/jobs`, where **Retry all** re-runs them (or let `--retry-missed` do it, below).
 
 For `review` and `always` jobs the closing block the runner asks for grows two
 optional lines before the status (for `always`, the review line is mandatory on
@@ -100,6 +100,21 @@ pi-cron-jobs add --name slack-todos --cron "*/15 8-19 * * 1-5" \
   --prompt "File the Slack messages listed below as Marc — Todos rows (slack-todos skill)."
 pi-cron-jobs set slack-todos --precheck ""   # remove it
 ```
+
+### Missed runs: wait for the Mac instead of skipping
+
+When the Mac is asleep at a job's time, launchd starts the wrapper on the next wake, which is usually a DarkWake: a ~45s background wake with the screen off. pi cannot finish there, so the run is skipped as `dark wake`. The same goes for a run with no network, or one cut short because the lid closed mid-run (`offline`, `slept during run`). Without more, the job waits for its next scheduled time or for you to retry it from `/jobs`.
+
+`--retry-missed 6h` (opt-in, per job) makes the wrapper wait instead. pi is not started; the wrapper keeps the job's lock and checks every 30s whether the Mac is fully awake and online. While the Mac sleeps the process is frozen and costs nothing. Once you open the lid, pi starts within about 30s. A run cut short by sleep or a lost network is run again the same way, 3 attempts in all. A real failure (including an expired login) is never retried.
+
+The wait ends at whichever comes first: the job's max wait (`6h`), or a minute before its next scheduled run, which launchd then starts as usual. A wait that runs out leaves one `dark wake … gave up after waiting 6h00` record, still a missed run, not a failure. While waiting, `/jobs` shows the job as `⏸ waiting for wake since 10:15` (not running, no `●`), and a run that waited or was retried carries a note: `⟳ waited 3h10 (Mac asleep)`, `⟳ attempt 2/3`.
+
+```bash
+pi-cron-jobs set email-triage --retry-missed 6h
+pi-cron-jobs set email-triage --retry-missed off
+```
+
+It is ignored for precheck jobs: their next check catches up anyway. Shutdown is not covered: launchd only catches up on runs missed while asleep.
 
 ## Requirements
 
@@ -181,6 +196,7 @@ pi-cron-jobs status               # launchd load state per job
 | `--max-runs N` | cap total executions |
 | `--notify failure\|always\|review` | when a run gets your attention (see above) |
 | `--precheck CMD` | shell gate run before pi; no output = skip pi (see above) |
+| `--retry-missed 6h` | Mac asleep or offline: wait up to 6h (never past the next run) for a full wake, then run; rerun if cut short (see above). `off` on `set` |
 
 Cron is expanded into launchd `StartCalendarInterval` entries (ranges, lists,
 steps, `*/n` supported). `* * * * *` = every minute; `0 9 * * 1-5` = weekdays 9am.

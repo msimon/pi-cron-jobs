@@ -13,6 +13,7 @@ import { slugify } from "./core/ids";
 import { getScheduler } from "./scheduler/index";
 import { expandCron } from "./scheduler/cron";
 import { isCompleted, isScheduled, NOTIFY_POLICIES, notifyPolicy } from "./core/jobs";
+import { fmtDuration } from "./core/sleep";
 import type { Execution, IdleCheck, Job, NotifyPolicy, Schedule, ThreadMode } from "./core/types";
 
 type Flags = { _: string[]; bools: Set<string>; vals: Map<string, string> };
@@ -80,6 +81,7 @@ async function cmdAdd(f: Flags): Promise<void> {
 		.filter(Boolean);
 	const maxRunsRaw = f.vals.get("max-runs");
 	const notify = parseNotify(f.vals.get("notify"));
+	const retryMissed = parseRetryMissed(f.vals.get("retry-missed"));
 
 	const job: Job = {
 		id,
@@ -98,12 +100,14 @@ async function cmdAdd(f: Flags): Promise<void> {
 		timeoutMs: parseDuration(f.vals.get("timeout"), 600_000),
 		...(notify ? { notify } : {}),
 		...(f.vals.get("precheck") ? { precheck: f.vals.get("precheck") } : {}),
+		...(retryMissed ? { retryMissed } : {}),
 	};
+	warnRetryMissedPrecheck(job);
 	store.upsertJob(job);
 	const scheduler = await getScheduler();
 	scheduler.install(job);
 	console.log(
-		`added + scheduled "${id}" (${describeSchedule(schedule)}, notify=${notifyPolicy(job)}) cwd=${job.cwd}`,
+		`added + scheduled "${id}" (${describeSchedule(schedule)}, notify=${notifyPolicy(job)}${describeRetryMissed(job)}) cwd=${job.cwd}`,
 	);
 }
 
@@ -129,9 +133,27 @@ function parseNotify(raw: string | undefined): NotifyPolicy | undefined {
 	return raw as NotifyPolicy;
 }
 
+// --retry-missed 6h turns it on with that max wait; off (or "") turns it off.
+function parseRetryMissed(raw: string | undefined): number | null | undefined {
+	if (raw === undefined) return undefined;
+	if (raw === "" || raw === "off") return null;
+	if (!/^\d+\s*(ms|s|m|h)?$/.test(raw) || parseDuration(raw, 0) <= 0)
+		die(`--retry-missed takes a max wait like 6h or 90m, or "off" (got "${raw}")`);
+	return parseDuration(raw, 0);
+}
+
+function describeRetryMissed(job: Job): string {
+	return job.retryMissed ? `, retry-missed=${fmtDuration(job.retryMissed)}` : "";
+}
+
+function warnRetryMissedPrecheck(job: Job): void {
+	if (job.retryMissed && job.precheck)
+		console.warn("warning: --retry-missed is ignored for a precheck job (its next check catches up anyway).");
+}
+
 // Change an existing job in jobs.json, then bring the OS scheduler in line.
 async function cmdSet(f: Flags): Promise<void> {
-	const id = f._[0] ?? die("usage: set <jobId> [--notify P] [--name N] [--prompt P] [--cron EXPR [--tz TZ] | --at ISO] [--cwd DIR] [--model M] [--timeout 10m] [--max-runs N] [--precheck CMD]");
+	const id = f._[0] ?? die("usage: set <jobId> [--notify P] [--name N] [--prompt P] [--cron EXPR [--tz TZ] | --at ISO] [--cwd DIR] [--model M] [--timeout 10m] [--max-runs N] [--precheck CMD] [--retry-missed 6h|off]");
 	const job = store.getJob(id) ?? die(`no such job: ${id}`);
 	const cron = f.vals.get("cron");
 	const at = f.vals.get("at");
@@ -147,6 +169,7 @@ async function cmdSet(f: Flags): Promise<void> {
 	if (f.vals.has("timeout")) next.timeoutMs = parseDuration(f.vals.get("timeout"), job.timeoutMs);
 	if (f.vals.has("max-runs")) next.maxRuns = f.vals.get("max-runs") ? Number(f.vals.get("max-runs")) : null;
 	if (f.vals.has("precheck")) next.precheck = f.vals.get("precheck") || null; // --precheck "" removes it
+	if (f.vals.has("retry-missed")) next.retryMissed = parseRetryMissed(f.vals.get("retry-missed")) ?? null;
 	if (cron || at) {
 		next.schedule = parseSchedule(cron, at, f.vals.get("tz"));
 		next.completedAt = null; // a new time re-arms a finished one-shot
@@ -154,13 +177,14 @@ async function cmdSet(f: Flags): Promise<void> {
 		next.schedule = { ...next.schedule, tz: f.vals.get("tz") };
 	}
 	if (JSON.stringify(next) === JSON.stringify(job)) die("nothing to change");
+	warnRetryMissedPrecheck(next);
 
 	store.upsertJob(next);
 	const scheduler = await getScheduler();
 	if (isScheduled(next)) scheduler.install(next);
 	else scheduler.remove(next.id);
 	console.log(
-		`updated "${id}" (${describeSchedule(next.schedule)}, notify=${notifyPolicy(next)})${isScheduled(next) ? "" : " — not scheduled"}`,
+		`updated "${id}" (${describeSchedule(next.schedule)}, notify=${notifyPolicy(next)}${describeRetryMissed(next)})${isScheduled(next) ? "" : " — not scheduled"}`,
 	);
 }
 
@@ -190,7 +214,7 @@ function cmdList(f: Flags): void {
 		const inbox = open ? ` · ${open} to review` : "";
 		const check = j.precheck ? `\n  ${describeLastCheck(j.id)}` : "";
 		console.log(
-			`${j.id}${flag}\n  ${j.name}\n  ${describeSchedule(j.schedule)} · notify=${notifyPolicy(j)} · runs=${mine.length} · last=${status}${inbox}${check}`,
+			`${j.id}${flag}\n  ${j.name}\n  ${describeSchedule(j.schedule)} · notify=${notifyPolicy(j)}${describeRetryMissed(j).replace(", ", " · ")} · runs=${mine.length} · last=${status}${inbox}${check}`,
 		);
 	}
 }
@@ -240,7 +264,8 @@ function printExecLine(e: Execution): void {
 	const warn = e.warning ? " ⚠" : "";
 	const reason = e.reason ? ` — ${e.reason}` : "";
 	const review = e.review ? `  📥 ${e.review}` : "";
-	console.log(`  ${e.startedAt}  ${e.status}${warn}${reason}${review}  [${e.executionId}]`);
+	const retry = e.retryNote ? `  ⟳ ${e.retryNote}` : "";
+	console.log(`  ${e.startedAt}  ${e.status}${warn}${reason}${retry}${review}  [${e.executionId}]`);
 }
 
 // `run a b c` runs the jobs one after the other (used by /jobs "Retry all"),
@@ -361,8 +386,10 @@ function usage(): void {
 			"      [--thread per-execution|continuous] [--timeout 10m] [--max-runs N] [--id SLUG]",
 			"      [--notify failure|always|review]  # default: failure (cron), always (--at)",
 			"      [--precheck CMD]  # shell gate: exit 0 + no output = skip pi; output = run, appended to prompt",
+			"      [--retry-missed 6h]  # Mac asleep/offline: wait up to 6h for a full wake, then run (and rerun if cut short)",
 			"  set <jobId> [--notify P] [--name N] [--prompt P] [--cron EXPR [--tz TZ] | --at ISO]",
-			"      [--cwd DIR] [--model M] [--timeout 10m] [--max-runs N] [--precheck CMD|\"\"]  # edit + reschedule",
+			"      [--cwd DIR] [--model M] [--timeout 10m] [--max-runs N] [--precheck CMD|\"\"]",
+			"      [--retry-missed 6h|off]  # edit + reschedule",
 			"  list [--json]",
 			"  show <jobId>",
 			"  executions <jobId> [--all] [--json]  # --all: include idle prechecks",

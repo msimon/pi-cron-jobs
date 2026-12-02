@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { expandCron, onceInterval } from "../src/scheduler/cron";
+import { expandCron, nextCronRun, onceInterval } from "../src/scheduler/cron";
 
 test("every minute -> single empty dict", () => {
 	expect(expandCron("* * * * *").intervals).toEqual([{}]);
@@ -45,6 +45,18 @@ test("rejects out-of-range", () => {
 test("rejects explosive expansion", () => {
 	// every minute of every hour with explicit lists would blow up; use a big product
 	expect(() => expandCron("0-59 0-23 * * *")).toThrow();
+});
+
+test("nextCronRun: next matching local minute, strictly after", () => {
+	const at = (d: number, h: number, m: number) => new Date(2026, 11, d, h, m); // Dec 2026: 2nd = Wed
+	expect(nextCronRun("15 10,14 * * 1-5", at(2, 10, 15))).toEqual(at(2, 14, 15));
+	expect(nextCronRun("15 10,14 * * 1-5", at(4, 14, 30))).toEqual(at(7, 10, 15)); // Fri → Mon
+	expect(nextCronRun("*/15 8-19 * * 1-5", at(2, 10, 16))).toEqual(at(2, 10, 30));
+	expect(nextCronRun("0 11 * * 7", at(2, 12, 0))).toEqual(at(6, 11, 0)); // 7 = Sunday
+	expect(nextCronRun("0 9 1 * *", at(2, 9, 0))).toEqual(new Date(2027, 0, 1, 9, 0));
+	// launchd ANDs day-of-month and day-of-week: the 1st that is a Monday
+	expect(nextCronRun("0 9 1 * 1", at(2, 9, 0))).toEqual(new Date(2027, 1, 1, 9, 0));
+	expect(nextCronRun("0 9 30 2 *", at(2, 9, 0))).toBeNull();
 });
 
 test("onceInterval maps fields", () => {

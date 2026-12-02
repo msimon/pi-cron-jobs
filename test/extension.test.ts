@@ -675,6 +675,43 @@ test("a running job shows in the status bar, its /jobs row and on top of its run
 	await handlers.session_shutdown!({}, fakeCtx(after));
 });
 
+test("a wrapper waiting for a full wake shows as waiting, not running, and Retry leaves it alone", async () => {
+	const release = store.acquireLock("triage", {
+		executionId: "wait1",
+		sessionId: "triage__wait1",
+		logPath: path.join(dir, "wait1.log"),
+		startedAt: new Date().toISOString(),
+		waitingSince: new Date().toISOString(),
+	})!;
+	try {
+		const cap: Captured = { notify: [], status: [] };
+		const { handlers, commands } = wire();
+		await handlers.session_start!({}, fakeCtx(cap));
+		expect(cap.status.find((s) => s?.startsWith("cron:"))).not.toContain("●");
+		await handlers.session_shutdown!({}, fakeCtx(cap));
+
+		let jobsMenu: string[] = [];
+		let runsMenu: string[] = [];
+		const ctx = scriptedCtx(cap, [
+			(options) => {
+				jobsMenu = options;
+				return pickJob(options);
+			},
+			(options) => {
+				runsMenu = options;
+				return options[1]; // newest finished run
+			},
+			(options) => options.find((o) => o.includes("Retry")),
+		]);
+		await commands.jobs!.handler("", ctx);
+		expect(jobsMenu.find((o) => o.startsWith("Triage"))).toMatch(/— ⏸ waiting for wake since /);
+		expect(runsMenu[0]).toContain("⏸ waiting for a full wake");
+		expect(cap.notify.some(([m]) => m.includes("already waiting for a full wake"))).toBe(true);
+	} finally {
+		release();
+	}
+});
+
 test("sessionBlocks shows prompt, text, tool calls and result heads; skips the rest", () => {
 	const lines = [
 		{ type: "session", id: "s" },

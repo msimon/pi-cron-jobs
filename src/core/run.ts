@@ -14,7 +14,8 @@ import type { Execution, ExecutionStatus, IdleCheck, Job } from "./types";
 import { PRECHECK_TIMEOUT_MS, precheckErrorReason, promptWithPrecheck, runPrecheck } from "./precheck";
 import { DARK_WAKE_REASON_PREFIX, detectWakeState, type WakeState } from "./darkwake";
 import { waitForNetwork, type NetState } from "./network";
-import { OFFLINE_REASON_PREFIX, SLEPT_REASON_PREFIX, classifyStderr } from "./outcome";
+import { OFFLINE_REASON_PREFIX, SLEPT_REASON_PREFIX, classifyStderr, interruptKind } from "./outcome";
+import { nextCronRun } from "../scheduler/cron";
 import { AwakeClock, TICK_MS, fmtDuration } from "./sleep";
 
 export interface RunOptions {
@@ -24,6 +25,7 @@ export interface RunOptions {
 	wakeCheck?: () => WakeState;
 	networkCheck?: () => Promise<NetState>;
 	precheckTimeoutMs?: number;
+	wakePollMs?: number; // retryMissed: how often to re-check (default WAKE_POLL_MS)
 }
 
 interface SpawnResult {
@@ -184,6 +186,7 @@ function finalize(
 		warning?: boolean;
 		review?: string | null;
 		action?: string | null;
+		retryNote?: string | null;
 	},
 ): Execution {
 	const exec: Execution = {
@@ -198,6 +201,7 @@ function finalize(
 		warning: fields.warning ?? false,
 		logPath,
 		...(fields.review ? { review: fields.review, action: fields.action ?? null } : {}),
+		...(fields.retryNote ? { retryNote: fields.retryNote } : {}),
 	};
 	store.appendExecution(exec);
 	return exec;
@@ -227,6 +231,10 @@ export async function runJob(
 			reason: `maxRuns (${job.maxRuns}) reached`,
 		});
 	}
+
+	// retryMissed: wait for a full wake instead of skipping (see runWithRetry).
+	const deadline = retryDeadline(job, now);
+	if (deadline !== null) return runWithRetry(job, opts, now, deadline);
 
 	// A precheck job polls: a missed check is caught by the next one, so a check
 	// the Mac slept through or ran offline is idle, not a skip in the ledger.
@@ -290,21 +298,183 @@ export async function runJob(
 			precheckOutput = gate.output;
 		}
 
-		mkdirSync(path.dirname(logPath), { recursive: true });
-		const piBin = opts.piBin ?? process.env.PI_BIN ?? "pi";
-		const args = buildPiArgs(job, sessionId, now, precheckOutput);
-		const result = await spawnPi(piBin, args, job.cwd, logPath, job.timeoutMs, [
+		return await runPi(job, { executionId, sessionId, logPath, startedAt: now }, opts, [
 			["wake", wake.detail],
 			["network", netState.detail],
-		]);
-		const outcome = deriveOutcome(result, job.timeoutMs);
-		return finalize(job, executionId, sessionId, logPath, now, {
-			...outcome,
-			...deriveReview(job, outcome, result.stdout),
-			exitCode: result.exitCode,
-		});
+		], precheckOutput);
 	} finally {
 		release();
+	}
+}
+
+// One execution's identity: its ledger id, conversation and log.
+interface RunIds {
+	executionId: string;
+	sessionId: string;
+	logPath: string;
+	startedAt: Date;
+}
+
+function newRunIds(job: Job, at: Date): RunIds {
+	const executionId = newExecutionId(at);
+	return {
+		executionId,
+		sessionId: sessionIdFor(job, executionId),
+		logPath: paths.logFile(job.id, executionId),
+		startedAt: at,
+	};
+}
+
+function lockInfo(run: RunIds, waitingSince?: string) {
+	return {
+		executionId: run.executionId,
+		sessionId: run.sessionId,
+		logPath: run.logPath,
+		startedAt: run.startedAt.toISOString(),
+		...(waitingSince ? { waitingSince } : {}),
+	};
+}
+
+// Spawn pi for one execution and append its result to the ledger.
+async function runPi(
+	job: Job,
+	run: RunIds,
+	opts: RunOptions,
+	notes: Array<[string, string]>,
+	precheckOutput?: string,
+	retryNote?: string | null,
+): Promise<Execution> {
+	mkdirSync(path.dirname(run.logPath), { recursive: true });
+	const piBin = opts.piBin ?? process.env.PI_BIN ?? "pi";
+	const args = buildPiArgs(job, run.sessionId, run.startedAt, precheckOutput);
+	const result = await spawnPi(piBin, args, job.cwd, run.logPath, job.timeoutMs, notes);
+	const outcome = deriveOutcome(result, job.timeoutMs);
+	return finalize(job, run.executionId, run.sessionId, run.logPath, run.startedAt, {
+		...outcome,
+		...deriveReview(job, outcome, result.stdout),
+		exitCode: result.exitCode,
+		retryNote,
+	});
+}
+
+// ---- retryMissed ----
+// A job with retryMissed does not skip a run the machine could not do. The
+// wrapper keeps the job's lock (so nothing starts a duplicate), checks every
+// WAKE_POLL_MS for a full wake and the network, then runs pi. While the Mac
+// sleeps the process is frozen and costs nothing; each DarkWake gives it one
+// check. A run cut short by sleep or a lost network is run again the same way,
+// up to MAX_ATTEMPTS in all, until the deadline.
+
+export const MAX_ATTEMPTS = 3;
+export const WAKE_POLL_MS = 30_000;
+// launchd does not start a job whose previous run is still alive, so stop
+// waiting a little before the next scheduled run and leave that one to it.
+const NEXT_RUN_MARGIN_MS = 60_000;
+
+// When a retryMissed job gives up: its own max wait, and never past its next
+// scheduled run. null = the job does not retry (unset, or a precheck job,
+// whose next check catches up anyway).
+export function retryDeadline(job: Job, now: Date): number | null {
+	if (!job.retryMissed || job.retryMissed <= 0 || job.precheck) return null;
+	let deadline = now.getTime() + job.retryMissed;
+	if (job.schedule.kind === "cron") {
+		const next = nextCronRun(job.schedule.expr, now);
+		if (next) deadline = Math.min(deadline, next.getTime() - NEXT_RUN_MARGIN_MS);
+	}
+	return deadline;
+}
+
+async function runWithRetry(job: Job, opts: RunOptions, now: Date, deadline: number): Promise<Execution> {
+	const launch = newRunIds(job, now);
+	const release = store.acquireLock(job.id, lockInfo(launch));
+	if (!release) {
+		return finalize(job, launch.executionId, launch.sessionId, launch.logPath, now, {
+			status: "skipped",
+			reason: "overlapping execution still running",
+		});
+	}
+	const pollMs = opts.wakePollMs ?? WAKE_POLL_MS;
+	let last: Execution | null = null;
+	try {
+		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+			const ready = await waitUntilReady(job, launch, deadline, pollMs, opts);
+			if (!ready.ok) {
+				// An attempt that was cut short already stands for this run in the ledger.
+				if (last) return last;
+				return finalize(job, launch.executionId, launch.sessionId, launch.logPath, now, {
+					status: "skipped",
+					reason: ready.reason,
+				});
+			}
+			// A run that waited is dated when pi starts, not when launchd fired.
+			const run = attempt === 1 && !ready.waitedMs ? launch : newRunIds(job, new Date());
+			store.describeLock(job.id, lockInfo(run));
+			const note = retryNote(attempt, ready.waitedMs, ready.blocker);
+			const notes: Array<[string, string]> = [
+				["wake", ready.wake.detail],
+				["network", ready.net.detail],
+			];
+			if (note) notes.push(["retry", note]);
+			last = await runPi(job, run, opts, notes, undefined, note);
+			if (interruptKind(last) === null) return last;
+		}
+		return last!;
+	} finally {
+		release();
+	}
+}
+
+export function retryNote(attempt: number, waitedMs: number, blocker: string | null): string | null {
+	const parts: string[] = [];
+	if (attempt > 1) parts.push(`attempt ${attempt}/${MAX_ATTEMPTS}`);
+	if (waitedMs > 0) parts.push(`waited ${fmtDuration(waitedMs)}${blocker ? ` (${blocker})` : ""}`);
+	return parts.length ? parts.join(", ") : null;
+}
+
+type Ready =
+	| { ok: true; wake: WakeState; net: NetState; waitedMs: number; blocker: string | null }
+	| { ok: false; reason: string };
+
+// Check now, then every pollMs until the Mac is fully awake and online, or the
+// deadline passes. The give-up reason keeps the dark wake / offline prefix, so
+// the run still shows as missed (not failed) in /jobs.
+async function waitUntilReady(
+	job: Job,
+	run: RunIds,
+	deadline: number,
+	pollMs: number,
+	opts: RunOptions,
+): Promise<Ready> {
+	const wakeCheck = opts.wakeCheck ?? detectWakeState;
+	const networkCheck = opts.networkCheck ?? (() => waitForNetwork());
+	const start = Date.now();
+	let waitingSince: string | null = null;
+	let blocker: string | null = null;
+	for (;;) {
+		const wake = wakeCheck();
+		let why: string;
+		if (wake.darkWake) {
+			why = `${DARK_WAKE_REASON_PREFIX} — ${wake.detail}`;
+			blocker ??= "Mac asleep";
+		} else {
+			const net = await networkCheck();
+			if (net.online) {
+				const waitedMs = waitingSince ? Date.now() - start : 0;
+				return { ok: true, wake, net, waitedMs, blocker: waitingSince ? blocker : null };
+			}
+			why = `${OFFLINE_REASON_PREFIX} — ${net.detail}`;
+			blocker ??= "offline";
+		}
+		const left = deadline - Date.now();
+		if (left <= 0) {
+			const waited = waitingSince ? ` after waiting ${fmtDuration(Date.now() - start)}` : "";
+			return { ok: false, reason: `${why}; gave up${waited} (retry window over)` };
+		}
+		if (!waitingSince) {
+			waitingSince = new Date().toISOString();
+			store.describeLock(job.id, lockInfo(run, waitingSince));
+		}
+		await new Promise((r) => setTimeout(r, Math.min(pollMs, left)));
 	}
 }
 

@@ -53,6 +53,12 @@ export interface Job {
 	// to do: no pi session, no ledger entry. Exit 0 with output = run pi with that
 	// output appended to the prompt. Non-zero exit or timeout = failure.
 	precheck?: string | null;
+	// Opt-in, in ms. A run that finds the Mac in a DarkWake (or offline) waits up
+	// to this long for a full wake instead of being skipped, and a run cut short
+	// by sleep or a lost network is run again (MAX_ATTEMPTS in all). Never past
+	// the job's next scheduled run. Unset = skip as before. Ignored for precheck
+	// jobs: their next check catches up anyway.
+	retryMissed?: number | null;
 }
 
 export interface Execution {
@@ -70,6 +76,9 @@ export interface Execution {
 	// "always" job). Listed under /jobs → To review until marked done.
 	review?: string | null;
 	action?: string | null; // PI_JOB_ACTION: prompt sent by "Run action"
+	// retryMissed: how this run came about ("waited 3h10 for a full wake",
+	// "attempt 2/3"). Unset for a run that started on time.
+	retryNote?: string | null;
 }
 
 // A run in flight. Lives in the job's lock file (not the ledger, which only
@@ -82,6 +91,9 @@ export interface RunningExecution {
 	logPath: string;
 	startedAt: string;
 	pid: number;
+	// Set while a retryMissed wrapper waits for a full wake: it holds the lock
+	// (so nothing starts a duplicate) but pi is not running yet.
+	waitingSince?: string;
 }
 
 // One precheck, written on every check (idle ones too, which leave no ledger

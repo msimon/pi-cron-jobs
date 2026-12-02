@@ -89,6 +89,36 @@ export function expandCron(expr: string): CronExpansion {
 	return { intervals, domDowConflict: domRestricted && dowRestricted };
 }
 
+// The first time after `after` (exclusive, minute resolution, local time) that
+// launchd would fire this expression, or null if none within `horizonDays`.
+// Matches launchd, not cron: when both day-of-month and day-of-week are set,
+// a day must match both (see domDowConflict).
+export function nextCronRun(expr: string, after: Date, horizonDays = 366): Date | null {
+	const parts = expr.trim().split(/\s+/);
+	if (parts.length !== 5)
+		throw new Error(`cron expression must have 5 fields, got ${parts.length}: "${expr}"`);
+	const [minutes, hours, doms, months, dows] = parts.map((p, i) =>
+		parseField(p, FIELDS[i]!.min, FIELDS[i]!.max),
+	);
+	const dowSet = dows ? new Set(dows.map((d) => (d === 7 ? 0 : d))) : null;
+	const allHours = hours ?? Array.from({ length: 24 }, (_, i) => i);
+	const allMinutes = minutes ?? Array.from({ length: 60 }, (_, i) => i);
+
+	const day = new Date(after.getFullYear(), after.getMonth(), after.getDate());
+	for (let n = 0; n <= horizonDays; n++, day.setDate(day.getDate() + 1)) {
+		if (months && !months.includes(day.getMonth() + 1)) continue;
+		if (doms && !doms.includes(day.getDate())) continue;
+		if (dowSet && !dowSet.has(day.getDay())) continue;
+		for (const h of allHours) {
+			for (const m of allMinutes) {
+				const t = new Date(day.getFullYear(), day.getMonth(), day.getDate(), h, m);
+				if (t.getTime() > after.getTime()) return t;
+			}
+		}
+	}
+	return null;
+}
+
 // One-shot: a specific local datetime → a single launchd dict (Month/Day/Hour/
 // Minute). launchd will otherwise repeat yearly, so once-jobs self-remove after
 // firing (handled by the runner cleanup).
